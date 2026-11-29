@@ -1,0 +1,81 @@
+//+------------------------------------------------------------------+
+//|                                                    Demon_9_0.mq5 |
+//|                                  Copyright 2026, High-Perf Trader|
+//+------------------------------------------------------------------+
+#property copyright "High-Perf Trader"
+#property version   "9.00"
+#property strict
+
+#include <Trade\Trade.mqh>
+CTrade trade;
+
+//--- AI Engine Settings / ตั้งค่าระบบ AI
+input group "--- AI Engine Settings / ตั้งค่าระบบ AI (150 AIs) ---"
+input string   InpTotalAIs             = "150";      // Total AI Pool / จำนวน AI ทั้งหมด (150)
+input string   InpMinAIVotes           = "78";       // Min AI Votes / คะแนนโหวตขั้นต่ำที่ต้องผ่าน (75-80)
+
+//--- Stop Loss & Risk-Reward Settings / ตั้งค่า SL และสัดส่วน RR
+input group "--- SL & RR Settings / ตั้งค่าจุดตัดขาดทุนและสัดส่วนกำไรต่อความเสี่ยง ---"
+input string   InpSL_Points            = "200";      // Stop Loss Points / ระยะ SL (พอยต์)
+input string   InpRR_RiskPart          = "2";        // RR Risk Part / สัดส่วนความเสี่ยง Risk (เช่น 2)
+input string   InpRR_RewardPart        = "3";        // RR Reward Part / สัดส่วนกำไร Reward (เช่น 3 -> 2:3)
+
+//--- Smart Peak Drop Guard Settings / ตั้งค่าตัวกันกำไรไหลกลับจากจุดสูงสุด
+input group "--- Smart Peak Drop Guard / ระบบกันกำไรไหลจากจุดสูงสุด ---"
+input string   InpUsePeakDropGuard     = "true";     // Enable Peak Drop Guard / เปิดใช้งานตัวกันกำไรไหล (true/false)
+input string   InpMinProfitToActivate  = "1.00";     // Min Profit to Activate / กำไรขั้นต่ำที่เริ่มเปิดระบบกันไหล
+input string   InpMaxAllowedDropPct    = "15.0";     // Max Drop % from Peak / ยอมให้กำไรไหลจากจุดพีคได้สูงสุด (%)
+
+//--- Risk & Execution Safeguards / ตั้งค่าความเสี่ยงและตัวกรองความปลอดภัย
+input group "--- Risk & Safeguards / การคุมความเสี่ยงและฟิลเตอร์ ---"
+input string   InpRiskPercent          = "0.4";      // Risk % per Trade / ความเสี่ยงต่อไม้ (% ของมาร์จิ้นว่าง)
+input string   InpDailyMaxLossPercent  = "5.0";      // Daily Max Loss % / ขาดทุนสูงสุดต่อวัน (% หยุดเทรดทันที)
+input string   InpDailyMaxProfitPercent= "10.0";     // Daily Max Profit % / เป้ากำไรสูงสุดต่อวัน (% หยุดเทรดทันที)
+input string   InpMaxConsecutiveLosses = "3";        // Max Consecutive Losses / แพ้ติดกันสูงสุดกี่ไม้ถึงสั่งพัก
+input string   InpLossPauseTime        = "01:00:00"; // Loss Pause Duration / เวลาพักเทรดเมื่อแพ้ติดกัน (ชม:นาที:วิ)
+input string   InpNewsFilterActive     = "true";     // News Filter Active / เปิดฟิลเตอร์กรองข่าวแรง (true/false)
+input string   InpNewsBufferMinutes    = "30";       // News Buffer Minutes / กันชนเวลาก่อน-หลังข่าวแรง (นาที)
+input string   InpMaxSpreadPoints      = "30";       // Max Spread Points / สเปรดสูงสุดที่ยอมให้เข้าเทรด (พอยต์)
+input string   InpAlwaysActive         = "true";     // Always Active / เทรดทุกช่วงเวลา (false = เฉพาะช่วงลอนดอน-นิวยอร์ก)
+input string   InpMaxRetries           = "10";       // Max Retries per Bar / จำนวนครั้งสูงสุดที่ลองส่งออเดอร์ต่อแท่ง
+input string   InpCooldownTime         = "00:03:00"; // Cooldown Time / เวลาหน่วงรอระหว่างไม้ (ชม:นาที:วิ)
+
+//--- Global State Variables
+int            g_totalAIs              = 150;
+int            g_retryCount            = 0;
+int            g_currentDay            = -1;
+int            g_consecutiveLosses     = 0;
+int            g_minVotes              = 78;
+int            g_slPoints              = 200;
+int            g_maxRetries            = 10;
+int            g_cooldownSeconds       = 180;
+int            g_newsBufferMinutes     = 30;
+int            g_maxConsecutiveLosses  = 3;
+int            g_lossPauseSeconds      = 3600;
+int            g_maxSpreadPoints       = 30;
+
+datetime       g_cooldownUntil         = 0;
+datetime       g_lossPauseUntil        = 0;
+datetime       g_lastEntryBarTime      = 0;
+datetime       g_lastRetryBarTime      = 0;
+ulong          g_lastCountedDealTicket = 0;
+
+double         g_dayStartBalance       = 0.0;
+double         g_peakProfit            = 0.0;
+double         g_riskPercent           = 0.4;
+double         g_dailyMaxLossPercent   = 5.0;
+double         g_dailyMaxProfitPercent = 10.0;
+double         g_minProfitToActivate   = 1.00;
+double         g_maxAllowedDropPct     = 15.0;
+double         g_rrRisk                = 2.0;
+double         g_rrReward              = 3.0;
+
+bool           g_guardActive           = false;
+bool           g_newsFilterActive      = true;
+bool           g_alwaysActive          = true;
+bool           g_usePeakDropGuard      = true;
+
+ENUM_TIMEFRAMES g_tfFast               = PERIOD_M1;
+ENUM_TIMEFRAMES g_tfBase               = PERIOD_M15;
+ENUM_TIMEFRAMES g_tfMid                = PERIOD_H1;
+ENUM_TIMEFRAMES g_tfHigh               = PERIOD_H4;
