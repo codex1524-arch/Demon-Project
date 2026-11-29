@@ -1,0 +1,147 @@
+//+------------------------------------------------------------------+
+//| Risk Lot Calculation & Event Handlers                            |
+//+------------------------------------------------------------------+
+double CalculateRiskLot() {
+   double freeM = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   double riskA = freeM * (g_riskPercent / 100.0);
+   double tickV = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double minL  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxL  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double stepL = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+
+   if(g_slPoints <= 0 || tickV <= 0.0 || stepL <= 0.0) return minL;
+
+   double rawLot = riskA / (g_slPoints * tickV);
+   double lot = MathFloor(rawLot / stepL) * stepL;
+   lot = NormalizeDouble(lot, 2);
+
+   if(lot < minL) lot = minL;
+   if(maxL > 0.0 && lot > maxL) lot = maxL;
+   return lot;
+}
+
+int OnInit() {
+   LoadTextInputs();
+   g_dayStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   g_currentDay = dt.day;
+   return(INIT_SUCCEEDED);
+}
+
+void OnDeinit(const int reason) {
+   Comment("");
+}
+
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result) {
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD && trans.deal > 0) {
+      RecordClosedTradeResult(trans.deal);
+   }
+}
+
+void OnTick() {
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   if(dt.day != g_currentDay) {
+      g_dayStartBalance   = AccountInfoDouble(ACCOUNT_BALANCE);
+      g_currentDay        = dt.day;
+      g_consecutiveLosses = 0;
+      g_lossPauseUntil    = 0;
+   }
+
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   double dPnL = (g_dayStartBalance > 0.0) ? ((eq - g_dayStartBalance) / g_dayStartBalance) * 100.0 : 0.0;
+
+   string sess = "";
+   double sw = 1.0;
+   bool activeSess = true;
+   GetMarketSessionDetails(sess, sw, activeSess);
+
+   if(dPnL <= -g_dailyMaxLossPercent || dPnL >= g_dailyMaxProfitPercent || TimeCurrent() < g_lossPauseUntil) {
+      UpdateDashboard("DAILY LIMIT / LOSS PAUSE", 0, 0, dPnL, sess);
+      return;
+   }
+
+   if(!g_alwaysActive && !activeSess) {
+      UpdateDashboard("WAITING ACTIVE SESSION", 0, 0, dPnL, sess);
+      return;
+   }
+
+   if(HasOpenPositionOnSymbol()) {
+      CheckPeakDropGuard();
+      UpdateDashboard("HOLDING (DEMON 9.0 GUARD)", 0, 0, dPnL, sess);
+      return;
+   }
+
+   int buy = 0;
+   int sell = 0;
+   GetAIVotes(buy, sell, sess);
+
+   if(AnalyzeRealNews() == -99) {
+      UpdateDashboard("HIGH-IMPACT NEWS PAUSE", buy, sell, dPnL, sess);
+      return;
+   }
+
+   int currentSpread = (int)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   if(g_maxSpreadPoints > 0 && currentSpread > g_maxSpreadPoints) {
+      UpdateDashboard("SPREAD TOO HIGH (" + IntegerToString(currentSpread) + ")", buy, sell, dPnL, sess);
+      return;
+   }
+
+   if(TimeCurrent() < g_cooldownUntil) {
+      UpdateDashboard("COOLDOWN ACTIVE", buy, sell, dPnL, sess);
+      return;
+   }
+
+   datetime currentBarTime = iTime(_Symbol, g_tfBase, 0);
+   if(currentBarTime > 0 && currentBarTime != g_lastRetryBarTime) {
+      g_retryCount = 0;
+      g_lastRetryBarTime = currentBarTime;
+   }
+
+   if(currentBarTime > 0 && currentBarTime == g_lastEntryBarTime) {
+      UpdateDashboard("SAME BAR LOCKED", buy, sell, dPnL, sess);
+      return;
+   }
+
+   if(g_retryCount >= g_maxRetries) {
+      UpdateDashboard("MAX RETRIES REACHED ON BAR", buy, sell, dPnL, sess);
+      return;
+   }
+
+   double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   double ask   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(point <= 0.0 || ask <= 0.0 || bid <= 0.0) return;
+
+   int dynamicTP = (g_rrRisk > 0.0) ? (int)MathRound((g_slPoints / g_rrRisk) * g_rrReward) : (int)MathRound(g_slPoints * 1.5);
+   double lot = CalculateRiskLot();
+
+   if(buy >= g_minVotes && buy > sell) {
+      double sl = ask - (g_slPoints * point);
+      double tp = ask + (dynamicTP * point);
+      if(trade.Buy(lot, _Symbol, ask, sl, tp, "Demon 9.0 Buy")) {
+         g_cooldownUntil = TimeCurrent() + g_cooldownSeconds;
+         g_lastEntryBarTime = currentBarTime;
+         g_retryCount = 0;
+      } else {
+         g_retryCount++;
+         if(g_retryCount >= g_maxRetries) g_cooldownUntil = TimeCurrent() + g_cooldownSeconds;
+      }
+   } else if(sell >= g_minVotes && sell > buy) {
+      double sl = bid + (g_slPoints * point);
+      double tp = bid - (dynamicTP * point);
+      if(trade.Sell(lot, _Symbol, bid, sl, tp, "Demon 9.0 Sell")) {
+         g_cooldownUntil = TimeCurrent() + g_cooldownSeconds;
+         g_lastEntryBarTime = currentBarTime;
+         g_retryCount = 0;
+      } else {
+         g_retryCount++;
+         if(g_retryCount >= g_maxRetries) g_cooldownUntil = TimeCurrent() + g_cooldownSeconds;
+      }
+   } else {
+      UpdateDashboard("SCANNING AIs (DEMON 9.0)", buy, sell, dPnL, sess);
+   }
+}
