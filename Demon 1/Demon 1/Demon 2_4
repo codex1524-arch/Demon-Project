@@ -1,0 +1,183 @@
+//+------------------------------------------------------------------+
+//| Helper Functions & Voting Engine                                 |
+//+------------------------------------------------------------------+
+int ParseTimeToSeconds(string timeStr) {
+   string parts[];
+   ushort u_sep = StringGetCharacter(":", 0);
+   if(StringSplit(timeStr, u_sep, parts) == 3) {
+      int h = (int)StringToInteger(parts[0]);
+      int m = (int)StringToInteger(parts[1]);
+      int s = (int)StringToInteger(parts[2]);
+      return MathMax(0, (h * 3600) + (m * 60) + s);
+   }
+   return 180;
+}
+
+void GetMarketSessionDetails(string &name, double &weight, bool &activeSession) {
+   MqlDateTime dt;
+   TimeToStruct(TimeGMT(), dt);
+   int h = dt.hour;
+   bool ld = (h >= 8 && h < 16);
+   bool ny = (h >= 13 && h < 21);
+   activeSession = (ld || ny);
+
+   if(ld && ny) {
+      name = "🔥 [LONDON-NY OVERLAP]";
+      weight = 1.2;
+   } else if(ld) {
+      name = "🇬🇧 [LONDON SESSION]";
+      weight = 1.05;
+   } else if(ny) {
+      name = "🇺🇸 [NEW YORK SESSION]";
+      weight = 1.05;
+   } else {
+      name = "🌙 [OFF-PEAK SESSION]";
+      weight = 0.85;
+   }
+}
+
+double GetAverageClosedRange(ENUM_TIMEFRAMES tf, int startShift, int count) {
+   if(count <= 0) return 0.0;
+   MqlRates r[];
+   ArraySetAsSeries(r, true);
+   if(CopyRates(_Symbol, tf, startShift, count, r) < count) return 0.0;
+
+   double sum = 0.0;
+   for(int i = 0; i < count; i++) {
+      sum += (r[i].high - r[i].low);
+   }
+   return sum / count;
+}
+
+void LoadTextInputs() {
+   g_totalAIs              = MathMax(1, (int)StringToInteger(InpTotalAIs));
+   g_slPoints              = (int)StringToInteger(InpSL_Points);
+   g_riskPercent           = StringToDouble(InpRiskPercent);
+   g_minVotes              = (int)StringToInteger(InpMinAIVotes);
+   g_rrRisk                = StringToDouble(InpRR_RiskPart);
+   g_rrReward              = StringToDouble(InpRR_RewardPart);
+   g_dailyMaxLossPercent   = StringToDouble(InpDailyMaxLossPercent);
+   g_dailyMaxProfitPercent = StringToDouble(InpDailyMaxProfitPercent);
+   g_minProfitToActivate   = StringToDouble(InpMinProfitToActivate);
+   g_maxAllowedDropPct     = StringToDouble(InpMaxAllowedDropPct);
+   g_maxSpreadPoints       = (int)StringToInteger(InpMaxSpreadPoints);
+   g_newsBufferMinutes     = (int)StringToInteger(InpNewsBufferMinutes);
+   g_maxConsecutiveLosses  = MathMax(1, (int)StringToInteger(InpMaxConsecutiveLosses));
+   g_maxRetries            = MathMax(1, (int)StringToInteger(InpMaxRetries));
+   g_cooldownSeconds       = ParseTimeToSeconds(InpCooldownTime);
+   g_lossPauseSeconds      = ParseTimeToSeconds(InpLossPauseTime);
+
+   g_newsFilterActive      = (StringToLower(InpNewsFilterActive) == "true");
+   g_alwaysActive          = (StringToLower(InpAlwaysActive) == "true");
+   g_usePeakDropGuard      = (StringToLower(InpUsePeakDropGuard) == "true");
+}
+
+bool HasOpenPositionOnSymbol() {
+   for(int i = PositionsTotal() - 1; i >= 0; i--) {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0 && PositionGetString(POSITION_SYMBOL) == _Symbol) {
+         return true;
+      }
+   }
+   return false;
+}
+
+void RecordClosedTradeResult(ulong dealTicket) {
+   if(dealTicket == 0 || dealTicket == g_lastCountedDealTicket) return;
+   if(!HistorySelect(TimeCurrent() - 86400, TimeCurrent() + 60)) return;
+
+   long entryType = HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
+   if(entryType != DEAL_ENTRY_OUT && entryType != DEAL_ENTRY_INOUT) return;
+   if(HistoryDealGetString(dealTicket, DEAL_SYMBOL) != _Symbol) return;
+
+   double profit = HistoryDealGetDouble(dealTicket, DEAL_PROFIT) +
+                   HistoryDealGetDouble(dealTicket, DEAL_SWAP) +
+                   HistoryDealGetDouble(dealTicket, DEAL_COMMISSION);
+
+   g_lastCountedDealTicket = dealTicket;
+
+   if(profit < 0.0) {
+      g_consecutiveLosses++;
+      if(g_consecutiveLosses >= g_maxConsecutiveLosses) {
+         g_lossPauseUntil = TimeCurrent() + g_lossPauseSeconds;
+         g_consecutiveLosses = 0;
+      }
+   } else if(profit > 0.0) {
+      g_consecutiveLosses = 0;
+   }
+}
+
+void UpdateDashboard(string status, int buy, int sell, double pnl, string sess) {
+   string txt = "=== 😈 DEMON 9.0 AI ENGINE ===\n";
+   txt += "SESSION: " + sess + " | STATUS: " + status + "\n";
+   txt += "DAILY PnL: " + DoubleToString(pnl, 2) + "% | RR RATIO: " + DoubleToString(g_rrRisk, 1) + ":" + DoubleToString(g_rrReward, 1) + "\n";
+   txt += "AI VOTES: BUY " + IntegerToString(buy) + " | SELL " + IntegerToString(sell) +
+          " (Req Min: " + IntegerToString(g_minVotes) + "/" + IntegerToString(g_totalAIs) + ")\n";
+   txt += "LOSS STREAK: " + IntegerToString(g_consecutiveLosses) + "/" + IntegerToString(g_maxConsecutiveLosses) +
+          " | RETRIES: " + IntegerToString(g_retryCount) + "/" + IntegerToString(g_maxRetries) + "\n";
+   txt += "ALLOCATION: Pat(20)|PA(24)|Trend(24)|Future(22)|SMC(24)|FastPB(22)|Close(14) [Cap:" + IntegerToString(g_totalAIs) + "]\n";
+   Comment(txt);
+}
+
+void GetAIVotes(int &buyVotes, int &sellVotes, string &sess) {
+   buyVotes = 0;
+   sellVotes = 0;
+   double sw = 1.0;
+   bool activeSess = true;
+   GetMarketSessionDetails(sess, sw, activeSess);
+
+   int newsRes = AnalyzeRealNews();
+   if(newsRes == -99) {
+      return;
+   }
+
+   int trM15  = AnalyzeRealTrend(g_tfBase);
+   int trH1   = AnalyzeRealTrend(g_tfMid);
+   int smcM15 = AnalyzeSMCStructure(g_tfBase);
+   int smcH1  = AnalyzeSMCStructure(g_tfMid);
+
+   // 1. Candle Pattern AIs (20 pts: M15=10, H1=10)
+   int patM15 = AnalyzeCandlePattern(g_tfBase);
+   int patH1  = AnalyzeCandlePattern(g_tfMid);
+   if(patM15 == 1) buyVotes += 10; else if(patM15 == -1) sellVotes += 10;
+   if(patH1  == 1) buyVotes += 10; else if(patH1  == -1) sellVotes += 10;
+
+   // 2. Price Action AIs (24 pts: M15=12, H1=12)
+   int paM15 = AnalyzePriceActionPattern(g_tfBase);
+   if(paM15 != 0) {
+      int ptsM15 = ((paM15 == trM15) || (paM15 == smcM15)) ? 12 : 5;
+      if(paM15 == 1) buyVotes += ptsM15; else sellVotes += ptsM15;
+   }
+
+   int paH1 = AnalyzePriceActionPattern(g_tfMid);
+   if(paH1 != 0) {
+      int ptsH1 = ((paH1 == trH1) || (paH1 == smcH1)) ? 12 : 5;
+      if(paH1 == 1) buyVotes += ptsH1; else sellVotes += ptsH1;
+   }
+
+   // 3. Real Trend EMA AIs (24 pts: M15=12, H1=12)
+   if(trM15 == 1) buyVotes += 12; else if(trM15 == -1) sellVotes += 12;
+   if(trH1  == 1) buyVotes += 12; else if(trH1  == -1) sellVotes += 12;
+
+   // 4. Future Momentum Structure AIs (22 pts: M15=11, H1=11)
+   int futM15 = AnalyzeFutureStructure(g_tfBase);
+   int futH1  = AnalyzeFutureStructure(g_tfMid);
+   if(futM15 == 1) buyVotes += 11; else if(futM15 == -1) sellVotes += 11;
+   if(futH1  == 1) buyVotes += 11; else if(futH1  == -1) sellVotes += 11;
+
+   // 5. SMC Structure AIs (24 pts: M15=12, H1=12)
+   if(smcM15 == 1) buyVotes += 12; else if(smcM15 == -1) sellVotes += 12;
+   if(smcH1  == 1) buyVotes += 12; else if(smcH1  == -1) sellVotes += 12;
+
+   // 6. Fast Pullback Aligned with H1 Trend AIs (22 pts)
+   int fastPB = AnalyzeFastPullbackAligned();
+   if(fastPB == 1) buyVotes += 22; else if(fastPB == -1) sellVotes += 22;
+
+   // 7. Candle Close Validation AIs (14 pts)
+   int closeValid = AnalyzeCandleCloseValidation();
+   if(closeValid == 1) buyVotes += 14; else if(closeValid == -1) sellVotes += 14;
+
+   double scaleToPool = (double)g_totalAIs / 150.0;
+   buyVotes  = (int)MathMin((double)g_totalAIs, MathRound(buyVotes * scaleToPool * sw));
+   sellVotes = (int)MathMin((double)g_totalAIs, MathRound(sellVotes * scaleToPool * sw));
+}
